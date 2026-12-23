@@ -4884,7 +4884,7 @@ static void coreModeTick() {
   if (now-coreLastHbMs>=CORE_HB_MS) { coreLastHbMs=now; coreSendHeartbeatToAll(); coreResendAdminToAll(); }
   bool changed=false;
   for (uint8_t i=0; i<CORE_MAX_NODES; i++) {
-    if (coreNodes[i].active && (now-coreNodes[i].lastHbMs)>CORE_NODE_TIMEOUT) {
+    if (coreNodes[i].active && (int32_t)(now-coreNodes[i].lastHbMs)>(int32_t)CORE_NODE_TIMEOUT) {
       Serial.printf("[CORE] Node %d timed out\n",i);
       esp_now_del_peer(coreNodes[i].mac);
       memset(&coreNodes[i], 0, sizeof(CoreNodeInfo));
@@ -5188,7 +5188,7 @@ static void nodeModeTick() {
 
   // Core-timeout detection: if the Core goes silent, stop scanning/sending
   // into the void and return to actively searching for a (possibly new) Core.
-  if (jcmkHaveCore && (now - jcmkCoreLastSeenMs >= JCMK_CORE_TIMEOUT_MS)) {
+  if (jcmkHaveCore && ((int32_t)(now - jcmkCoreLastSeenMs) >= (int32_t)JCMK_CORE_TIMEOUT_MS)) {
     Serial.println("[MESH] Core timed out — returning to search");
     if (esp_now_is_peer_exist(jcmkCoreMac)) esp_now_del_peer(jcmkCoreMac);
     jcmkHaveCore     = false;

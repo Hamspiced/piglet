@@ -635,7 +635,7 @@ static void nodeTick() {
   }
 
   // --- Core timeout: re-search if ADMIN/HB silent for CORE_TIMEOUT_MS ---
-  if (haveCore && lastAdminMs > 0 && (now - lastAdminMs) >= CORE_TIMEOUT_MS) {
+  if (haveCore && lastAdminMs > 0 && (int32_t)(now - lastAdminMs) >= (int32_t)CORE_TIMEOUT_MS) {
     Serial.println("[NODE] Core timed out — re-searching...");
     WiFi.scanDelete();
     resetToSearching();
