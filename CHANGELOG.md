@@ -1,5 +1,15 @@
 # Changelog
 
+## v3.12 (2026-12-23)
+
+### New Features
+- **Core-boot 20-second connect window before going headless** -- a board with `meshModeOnBoot=core` used to tear down its home WiFi connection and go fully headless into ESP-Now almost immediately after boot uploads finished, leaving no way to reach the Web UI (e.g. to turn Core mode back off, or wipe the SD card) without pulling the SD card. If the boot-time STA connection to the home network succeeded, the device now shows a 20-second "Entering Core Mode" countdown (with the IP to browse to) before tearing down STA. Loading the Web UI at any point during that window cancels Core auto-start for the rest of that boot entirely, so the already-existing Mesh Mode on Boot dropdown and Delete All button can be used -- no new Web UI controls were needed for this. Boards with no home network configured are unaffected (go straight into Core mode exactly as before, since there's no network to offer the window over). Applied to both the main Piglet firmware and the T-Dongle C5 standalone firmware.
+
+### Bug Fixes
+- **Intermittent "esp-aes: Failed to allocate memory" TLS connect failures (Test API Key buttons, uploads, self-update checks)** -- mbedTLS's own per-session buffers (TLS record read/write buffers, X.509 cert parsing, ECDHE/RSA handshake scratch space) were allocated from the same general internal-RAM pool that `MALLOC_CAP_DMA` is carved from -- the narrow region the hardware AES/crypto driver needs for its own small per-operation DMA descriptor. Every TLS session's worth of mbedTLS buffers competing with that pool was the root cause of the existing retry-loop workarounds around `client.connect()` throughout the upload/test-key/self-update code. mbedTLS's allocator is now redirected to PSRAM at boot (falling back to internal RAM if PSRAM is briefly exhausted, so this can never turn a would-have-succeeded allocation into a failure), freeing substantially more headroom in that pool -- the same fix already applied to ArduinoJson's own allocations (see `JsonPsramAllocator.h`), just one layer deeper. The existing connect retry loops and DMA-heap diagnostic logging are left in place as a safety net. Applied to both the main Piglet firmware and the T-Dongle C5 standalone firmware. Fix identified by a Discord community member.
+
+---
+
 ## v3.11 (2026-11-18)
 
 ### Bug Fixes

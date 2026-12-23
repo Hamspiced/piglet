@@ -23,6 +23,7 @@
 #include <sys/time.h>
 #include <esp_sleep.h>
 #include "esp_heap_caps.h"
+#include "mbedtls/platform.h"
 
 #if defined(CONFIG_IDF_TARGET_ESP32S3)
   #include <driver/rtc_io.h>
@@ -47,6 +48,27 @@
 // Always compiled in; actually enabled/disabled at runtime via the
 // `batteryTest` config key -- see battery_test.h.
 #include "battery_test.h"
+
+// ---------------- TLS memory (PSRAM) ----------------
+// mbedTLS's own per-session buffers (TLS record read/write buffers, X.509
+// cert parsing, ECDHE/RSA handshake scratch space) normally come from the
+// same general internal-RAM pool that MALLOC_CAP_DMA is carved from -- the
+// narrow region the hardware AES/crypto driver needs for its own small
+// per-operation DMA descriptor, separate from this. Every TLS session's
+// worth of mbedTLS buffers competing with that pool is exactly what causes
+// the intermittent "esp-aes: Failed to allocate memory" connect failures
+// already worked around elsewhere via retry loops (see logDmaHeap() in
+// WigleUpload.cpp/FirmwareUpdate.cpp). Same fix already applied to
+// ArduinoJson's allocations (see JsonPsramAllocator.h) -- redirecting
+// mbedTLS's much larger buffers to PSRAM frees far more headroom in that
+// pool. Falls back to internal RAM if PSRAM is briefly exhausted, so this
+// can never turn a would-have-succeeded allocation into a failure.
+static void* tlsCallocPsram(size_t n, size_t size) {
+  void* p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if (!p) p = heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return p;
+}
+static void tlsFreeAny(void* p) { heap_caps_free(p); }
 
 // ---------------- Deep Sleep ----------------
 static const uint32_t LONG_PRESS_MS = 2000;
@@ -455,6 +477,85 @@ static void waitForUpdatePromptOrTimeout(bool lcdOk) {
 }
 
 // ================================================================
+//  Core-boot "entering Core mode" window
+//  Shown only when meshModeOnBoot=Core AND the boot-time STA connection to
+//  the home network succeeded. A Core-only board is about to go fully
+//  headless into ESP-Now (STA torn down, Web UI unreachable) right after
+//  this -- this window gives an operator a chance to reach the Web UI
+//  (already running at this point, over the home network) before that
+//  happens. Counts down CORE_BOOT_CONNECT_MS; the instant handleRoot()
+//  serves a request (see webUiClientSeen, set in WebUI.cpp), the countdown
+//  is abandoned and this returns false -- Core auto-start is skipped for
+//  the rest of this boot, and normal operation continues instead, so an
+//  operator can use the Web UI's existing Mesh-Mode-on-Boot dropdown or
+//  Delete All button without anything new having to be built for that.
+//  Returns true if the window elapsed with no request observed, meaning
+//  the caller should proceed into Core mode exactly as before.
+// ================================================================
+static const uint32_t CORE_BOOT_CONNECT_MS = 20000;
+
+static bool waitForCoreBootWindowOrTimeout(bool lcdOk) {
+  Serial.println("[BOOT] Core mode: 20s window to reach Web UI before going headless...");
+  webUiClientSeen = false;
+
+  uint32_t start        = millis();
+  uint32_t lastDrawnSec = 0xFFFFFFFF;  // force an immediate first draw
+
+  while (millis() - start < CORE_BOOT_CONNECT_MS) {
+    server.handleClient();  // Web UI is already running -- actually serve requests here
+
+    if (webUiClientSeen) {
+      Serial.println("[BOOT] Web UI accessed during Core connect window -- cancelling Core auto-start");
+      if (lcdOk) {
+        display.clearDisplay();
+        display.setTextColor(SSD1306_WHITE);
+        display.setTextSize(2);
+        display.setCursor(0, 0);
+        display.print("Core Mode");
+        display.setTextSize(1);
+        display.drawFastHLine(0, OLED_YELLOW_H - 1, OLED_W, SSD1306_WHITE);
+        display.setCursor(0, OLED_YELLOW_H + 2);
+        display.println("Web UI active --");
+        display.println("Core on hold.");
+        display.println();
+        display.println("Change Mesh Mode or");
+        display.println("Delete All in Web UI,");
+        display.println("or reboot to retry.");
+        display.display();
+      }
+      return false;
+    }
+
+    uint32_t elapsed  = millis() - start;
+    uint32_t secsLeft = (CORE_BOOT_CONNECT_MS - elapsed + 999) / 1000;
+
+    if (secsLeft != lastDrawnSec && lcdOk) {
+      lastDrawnSec = secsLeft;
+      display.clearDisplay();
+      display.setTextColor(SSD1306_WHITE);
+      display.setTextSize(2);
+      display.setCursor(0, 0);
+      display.print("Core Mode");
+      display.setTextSize(1);
+      display.drawFastHLine(0, OLED_YELLOW_H - 1, OLED_W, SSD1306_WHITE);
+      display.setCursor(0, OLED_YELLOW_H + 2);
+      display.print("Entering in ");
+      display.print(secsLeft);
+      display.println("s");
+      display.println();
+      display.println("Web UI reachable at:");
+      display.println(WiFi.localIP());
+      display.display();
+    }
+
+    delay(10);
+  }
+
+  Serial.println("[BOOT] Core connect window elapsed -- proceeding to Core mode");
+  return true;
+}
+
+// ================================================================
 //  setup()
 // ================================================================
 void setup() {
@@ -462,6 +563,13 @@ void setup() {
   delay(200);
   Serial.println();
   Serial.printf("[BOOT] Reset reason: %d\n", (int)esp_reset_reason());
+
+  // Must happen before anything touches TLS (fwCheckForUpdate(), any
+  // upload/test-key call, etc.) and must only ever be set once per boot.
+  if (psramFound()) {
+    mbedtls_platform_set_calloc_free(tlsCallocPsram, tlsFreeAny);
+    Serial.println("[BOOT] mbedTLS allocations -> PSRAM");
+  }
 
   esp_sleep_wakeup_cause_t wakeup = esp_sleep_get_wakeup_cause();
   if (wakeup == ESP_SLEEP_WAKEUP_EXT0 || wakeup == ESP_SLEEP_WAKEUP_GPIO) {
@@ -873,18 +981,31 @@ void setup() {
       currentPage = 5;  // mesh page on XIAO
       enterNodeMode();
     } else if (mm == "core") {
-      // Tear down STA cleanly before entering Core — the STA connection
-      // (if any) was only needed for auto-upload and must not remain active
-      // or ESP-Now channel control will conflict with the STA home channel.
-      if (WiFi.status() == WL_CONNECTED || WiFi.getMode() != WIFI_OFF) {
-        Serial.println("[BOOT] Tearing down STA before Core mode");
-        WiFi.disconnect(true, true);
-        WiFi.mode(WIFI_OFF);
-        delay(150);
+      // Give an operator a reachable window before this board goes fully
+      // headless into ESP-Now Core mode (STA torn down below, Web UI no
+      // longer reachable) -- only possible if STA actually connected to the
+      // home network above. If the Web UI is accessed during that window,
+      // Core auto-start is skipped entirely for this boot; the existing Web
+      // UI already has what's needed from there (Mesh Mode on Boot dropdown
+      // + Save & Reboot, Delete All), so nothing new is built for that.
+      bool proceedToCore = !staOk || waitForCoreBootWindowOrTimeout(lcdOk);
+
+      if (proceedToCore) {
+        // Tear down STA cleanly before entering Core — the STA connection
+        // (if any) was only needed for auto-upload and must not remain active
+        // or ESP-Now channel control will conflict with the STA home channel.
+        if (WiFi.status() == WL_CONNECTED || WiFi.getMode() != WIFI_OFF) {
+          Serial.println("[BOOT] Tearing down STA before Core mode");
+          WiFi.disconnect(true, true);
+          WiFi.mode(WIFI_OFF);
+          delay(150);
+        }
+        Serial.println("[BOOT] meshModeOnBoot=Core — entering Mesh Core mode");
+        currentPage = 5;
+        enterCoreMode();
+      } else {
+        Serial.println("[BOOT] Core auto-start cancelled -- Web UI was accessed during the connect window");
       }
-      Serial.println("[BOOT] meshModeOnBoot=Core — entering Mesh Core mode");
-      currentPage = 5;
-      enterCoreMode();
     }
   }
 

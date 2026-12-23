@@ -1422,6 +1422,9 @@ static void handleUiLog() {
 }
 
 static void handleRoot() {
+  // Signals waitForCoreBootWindowOrTimeout() (Piglet.ino) that an operator
+  // has reached the Web UI during the boot-time Core-mode connect window.
+  webUiClientSeen = true;
   Serial.printf("[WEB] / requested  heap=%u largestBlock=%u largestBlock8bit=%u\n",
                 (unsigned)ESP.getFreeHeap(),
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),

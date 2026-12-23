@@ -27,6 +27,8 @@ bool apClientSeen = false;
 bool apWindowActive = false;
 const uint32_t AP_WINDOW_MS = 60000UL;
 
+bool webUiClientSeen = false;
+
 bool apExtended = false;
 uint32_t apExtendedStartMs = 0;
 bool apForceClose = false;

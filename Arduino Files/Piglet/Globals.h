@@ -1,5 +1,5 @@
 #pragma once
-#define FIRMWARE_VERSION "v3.11"
+#define FIRMWARE_VERSION "v3.12"
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -42,6 +42,11 @@ extern uint32_t apStartMs;
 extern bool apClientSeen;
 extern bool apWindowActive;
 extern const uint32_t AP_WINDOW_MS;
+
+// Set by handleRoot() the moment the Web UI's page is loaded -- used by
+// waitForCoreBootWindowOrTimeout() in Piglet.ino to detect that an operator
+// has reached the device during the boot-time Core-mode connect window.
+extern bool webUiClientSeen;
 
 // Extended AP window: triggered when the first client connects during the initial
 // 60 s window. Replaces the 60 s budget with a 5 min rolling timer that the WebUI
