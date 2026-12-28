@@ -44,6 +44,7 @@
 #include "esp32-hal-matrix.h"
 #include "YieldSched.h"
 #include "OtaProto.h"
+#include "CrashLog.h"
 #include <Update.h>
 #include "mbedtls/sha256.h"
 #include "mbedtls/platform.h"
@@ -264,6 +265,9 @@ struct Config {
   // case WiGLE/WDGoWars ever reject the gzip framing too -- flip off to
   // fall back to plain uncompressed uploads for those without a rebuild.
   bool gzipUploads = true;
+  // When true (default): each boot appends the reset reason to
+  // /crash/crash.log and moves any flash core dump to /crash/dump_NN.bin.
+  bool saveCrashReports = true;
 };
 
 Config cfg;
@@ -630,6 +634,10 @@ static void cfgAssignKV(const String& k, const String& v) {
     String vv = v; vv.toLowerCase();
     cfg.gzipUploads = (vv == "true" || vv == "1");
   }
+  else if (k == "saveCrashReports") {
+    String vv = v; vv.toLowerCase();
+    cfg.saveCrashReports = (vv == "true" || vv == "1");
+  }
 }
 
 static bool saveConfigToSD() {
@@ -681,6 +689,10 @@ static bool saveConfigToSD() {
   f.println("# Gzip-compress CSVs before upload (WiGLE: one merged archive per batch;");
   f.println("# WDGoWars/Wardrift: each file individually). Default true.");
   f.print("gzipUploads="); f.println(cfg.gzipUploads ? "true" : "false");
+
+  f.println("# Save reset reasons to /crash/crash.log and core dumps to");
+  f.println("# /crash/dump_NN.bin on the SD card at boot. Default true.");
+  f.print("saveCrashReports="); f.println(cfg.saveCrashReports ? "true" : "false");
 
   f.flush(); f.close();
   Serial.println("[CFG] Saved OK");
@@ -5597,6 +5609,7 @@ static void handleStatus() {
   c["uploadOnNetworkSeen"] = cfg.uploadOnNetworkSeen;
   c["wardriveGoBridge"] = cfg.wardriveGoBridge;
   c["autoUpdateHeadlessNodes"] = cfg.autoUpdateHeadlessNodes;
+  c["saveCrashReports"] = cfg.saveCrashReports;
   for (int i = 0; i < 10; i++) {
     c[String("ssidWhitelist") + String(i + 1)] = cfg.ssidWhitelist[i];
   }
@@ -8233,6 +8246,8 @@ static bool waitForCoreBootWindowOrTimeout() {
 //  setup()
 // ================================================================
 void setup() {
+  crashLogBegin();
+
   // Drive SD CS HIGH immediately — GPIO23 floats to input on any reset,
   // which can hold the SD card in a selected/confused state for the entire
   // Serial.begin + delay period (~3s) before the normal pin setup runs.
@@ -8290,6 +8305,7 @@ void setup() {
 
   // Load config
   if (sdOk) loadConfigFromSD();
+  if (cfg.saveCrashReports) crashLogWrite(sdOk, FIRMWARE_VERSION);
 
   // TFT init (after SD)
   digitalWrite(PINS.tft_rst, HIGH);
@@ -8398,6 +8414,7 @@ void setup() {
   // WiFi setup: mesh boot with a home network connects STA first for auto-upload,
   // then hands off to mesh. Mesh boot with no home network skips STA/AP entirely.
   // Normal wardriving boot tries STA and falls back to AP.
+  crashLogStage(CRASH_STAGE_WIFI);
   WiFi.mode(WIFI_STA);
   bool staOk = false;
   {
@@ -8447,6 +8464,7 @@ void setup() {
   }
 
   // Purge header-only CSVs before scanning or uploading
+  crashLogStage(CRASH_STAGE_CSV_CLEANUP);
   if (sdOk) {
     Serial.println("[SD] Cleaning up empty CSVs...");
     // inline cleanup for T-Dongle (no shared WigleUpload module)
@@ -8477,6 +8495,7 @@ void setup() {
 
   // Boot upload: WDGoWars first (if key set), then WiGLE (if token set).
   // maxBootUploads: -1=all, 0=disabled, 1+=capped.
+  crashLogStage(CRASH_STAGE_UPLOAD);
   {
     bool hasWigle = cfg.wigleBasicToken.length() > 0;
     bool hasWdg   = cfg.wdgwarsApiKey.length()   > 0;
@@ -8494,6 +8513,7 @@ void setup() {
   }
 
   // Open fresh log
+  crashLogStage(CRASH_STAGE_OPEN_LOG);
   if (sdOk) {
     bool lfOk = openLogFile();
     Serial.print("[SD] Log file: "); Serial.println(lfOk ? "OK" : "FAIL");
@@ -8503,6 +8523,7 @@ void setup() {
   // Core mode: STA was used for upload above and must be torn down so
   // ESP-Now can start cleanly on the admin channel without interference.
   // Node mode: STA was already skipped.
+  crashLogStage(CRASH_STAGE_MESH_START);
   {
     String mm = cfg.meshModeOnBoot;
     mm.toLowerCase();
@@ -8558,6 +8579,7 @@ void setup() {
 //  loop()
 // ================================================================
 void loop() {
+  crashLogTick();
   server.handleClient();
 
   // AP window
@@ -8651,6 +8673,7 @@ void loop() {
   pollButton();
 
   // TFT dispatch — pig ~90 ms, mesh node 1 s, others 500 ms
+  crashLogStage(CRASH_STAGE_DISPLAY);
   if (currentPage == 3) {
     pigAnimTickTFT();
   } else if (currentPage == 4) {
@@ -8674,6 +8697,7 @@ void loop() {
 
   // Skip STA transition handler in mesh mode — it calls WiFi.disconnect(wifioff=true)
   // which stops the WiFi driver and deinits ESP-Now.
+  crashLogStage(CRASH_STAGE_NETWORK);
   if (!meshNodeActive && !meshCoreActive) {
     handleStaTransitions();
     checkHomeNetworkReturn();
@@ -8685,6 +8709,7 @@ void loop() {
   fwDownloadTick();
 
   // Scanning — mesh page handles its own logic; skip normal scan path
+  crashLogStage(CRASH_STAGE_SCAN);
   if (currentPage == 4) {
     if (meshCoreActive) coreModeTick();
     else                nodeModeTick();
@@ -8700,5 +8725,6 @@ void loop() {
     if (allowScan) doScanOnce();
   }
 
+  crashLogStage(CRASH_STAGE_IDLE);
   delay(10);
 }
