@@ -4326,7 +4326,7 @@ static void coreQueueRegistration(const uint8_t* mac, const uint8_t* data, int l
   CorReqSlot& slot = coreReqBuf[i];
   if (i != coreReqTail) {
     if (isPiglet) slot.isPiglet = true;
-    if (boardType != PIGLET_BOARD_UNKNOWN) slot.boardType = boardType;
+    if (slot.boardType == PIGLET_BOARD_UNKNOWN) slot.boardType = boardType;
     if (version[0]) memcpy(slot.version, version, sizeof(slot.version));
   } else {
     uint8_t next = (coreReqTail + 1) % CORE_REQ_QUEUE;
@@ -4375,6 +4375,8 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
             found = true; break;
           }
         }
+        // TEXT carries scan-line data, not the marker -- conservatively
+        // treat as non-Piglet until the node's next heartbeat.
         if (!found) coreQueueRegistration(info->src_addr, data, len);
       }
     } else if (type == JCMK_MSG_HEARTBEAT) {
