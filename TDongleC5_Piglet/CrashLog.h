@@ -43,7 +43,7 @@ struct CrashState {
 
 static const uint32_t CRASH_STATE_MAGIC   = 0x50494731;
 static const uint32_t CRASH_LOG_MAX_BYTES = 256UL * 1024UL;
-static const uint8_t  CRASH_DUMP_SLOTS    = 10;
+static const uint8_t  CRASH_DUMP_SLOTS    = 20;
 static const char*    CRASH_DIR          = "/crash";
 static const char*    CRASH_LOG_PATH     = "/crash/crash.log";
 static const char*    CRASH_LOG_OLD_PATH = "/crash/crash.old.log";
