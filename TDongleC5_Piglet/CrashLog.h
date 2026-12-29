@@ -73,11 +73,6 @@ static const char* crashResetReasonName(esp_reset_reason_t reason) {
   }
 }
 
-static bool crashResetWasCrash(esp_reset_reason_t reason) {
-  return reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT || reason == ESP_RST_TASK_WDT ||
-         reason == ESP_RST_WDT || reason == ESP_RST_CPU_LOCKUP;
-}
-
 static uint32_t crashChecksum(const CrashState& state) {
   const uint32_t* words = (const uint32_t*)&state;
   uint32_t sum = 0x9E3779B9;
@@ -183,7 +178,7 @@ static void crashPrintReset(Print& out, const char* firmware) {
 }
 
 static void crashPrintDump(Print& out) {
-  out.print(crashResetWasCrash(esp_reset_reason()) ? " | crash:" : " | earlier-crash:");
+  out.print(" | crash:");
   esp_core_dump_summary_t* summary = (esp_core_dump_summary_t*)calloc(1, sizeof(esp_core_dump_summary_t));
   if (summary && esp_core_dump_get_summary(summary) == ESP_OK) {
     out.printf(" task=%.16s pc=0x%08lx ra=0x%08lx cause=0x%lx addr=0x%08lx",
