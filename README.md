@@ -476,6 +476,15 @@ wardriveGoBridge=false
 # Values: true or false
 
 autoUpdateHeadlessNodes=false
+
+# ------------------------------------------------------------
+# Save Crash Reports (T-Dongle C5 only)
+# ------------------------------------------------------------
+# When true, each boot appends the reset reason and last known state to
+# /crash/crash.log and moves any flash core dump to /crash/dump_NN.bin.
+# Values: true or false
+
+saveCrashReports=true
 ```
 
 ### Auto-Start Wardriving After Uploads — How to Disable
