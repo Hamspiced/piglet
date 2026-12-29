@@ -3474,6 +3474,7 @@ struct CorReqSlot  { uint8_t mac[6]; bool isBiscuit; bool isPiglet; uint8_t boar
 struct CorTextSlot { char    line[JCMK_TEXT_MAX + 1]; };
 static CorReqSlot         coreReqBuf[CORE_REQ_QUEUE];
 static volatile uint8_t   coreReqHead = 0, coreReqTail = 0;
+static portMUX_TYPE       coreReqMux = portMUX_INITIALIZER_UNLOCKED;
 static CorTextSlot        coreTextBuf[CORE_TEXT_QUEUE];
 static volatile uint8_t   coreTextHead = 0, coreTextTail = 0;
 
@@ -4337,6 +4338,34 @@ static void coreUpdatePromptConfirm() {
   coreOtaStart(pendingUpdateNodes[0]);
 }
 
+static void coreQueueRegistration(const uint8_t* mac, const uint8_t* data, int len) {
+  bool    isPiglet  = jcmkHasPigletMarker(data, len);
+  uint8_t boardType = jcmkGetPigletBoardType(data, len);
+  char    version[PIGLET_VERSION_LEN + 1];
+  jcmkGetPigletVersion(data, len, version);
+
+  portENTER_CRITICAL(&coreReqMux);
+  uint8_t i = coreReqHead;
+  while (i != coreReqTail && memcmp(coreReqBuf[i].mac, mac, 6) != 0) i = (i + 1) % CORE_REQ_QUEUE;
+  CorReqSlot& slot = coreReqBuf[i];
+  if (i != coreReqTail) {
+    if (isPiglet) slot.isPiglet = true;
+    if (slot.boardType == PIGLET_BOARD_UNKNOWN) slot.boardType = boardType;
+    if (version[0]) memcpy(slot.version, version, sizeof(slot.version));
+  } else {
+    uint8_t next = (coreReqTail + 1) % CORE_REQ_QUEUE;
+    if (next != coreReqHead) {
+      memcpy(slot.mac, mac, 6);
+      slot.isBiscuit = (len >= (int)sizeof(jcmk_text_msg_t));
+      slot.isPiglet  = isPiglet;
+      slot.boardType = boardType;
+      memcpy(slot.version, version, sizeof(slot.version));
+      coreReqTail = next;
+    }
+  }
+  portEXIT_CRITICAL(&coreReqMux);
+}
+
 // ESP-Now receive callback — handles both Node and Core roles
 static void jcmkOnRecv(const esp_now_recv_info_t* info,
                         const uint8_t* data, int len) {
@@ -4350,15 +4379,7 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
         info->src_addr[0],info->src_addr[1],info->src_addr[2],
         info->src_addr[3],info->src_addr[4],info->src_addr[5], len);
       coreSendReply(info->src_addr);
-      uint8_t next = (coreReqTail + 1) % CORE_REQ_QUEUE;
-      if (next != coreReqHead) {
-        memcpy(coreReqBuf[coreReqTail].mac, info->src_addr, 6);
-        coreReqBuf[coreReqTail].isBiscuit = (len >= (int)sizeof(jcmk_text_msg_t));
-        coreReqBuf[coreReqTail].isPiglet  = jcmkHasPigletMarker(data, len);
-        coreReqBuf[coreReqTail].boardType = jcmkGetPigletBoardType(data, len);
-        jcmkGetPigletVersion(data, len, coreReqBuf[coreReqTail].version);
-        coreReqTail = next;
-      }
+      coreQueueRegistration(info->src_addr, data, len);
     } else if (type == JCMK_MSG_TEXT && len >= 11) {
       const jcmk_text_msg_t* tm = (const jcmk_text_msg_t*)data;
       uint8_t next = (coreTextTail + 1) % CORE_TEXT_QUEUE;
@@ -4378,19 +4399,9 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
             found = true; break;
           }
         }
-        if (!found) {
-          uint8_t nxt = (coreReqTail + 1) % CORE_REQ_QUEUE;
-          if (nxt != coreReqHead) {
-            memcpy(coreReqBuf[coreReqTail].mac, info->src_addr, 6);
-            coreReqBuf[coreReqTail].isBiscuit = (len >= (int)sizeof(jcmk_text_msg_t));
-            // TEXT carries scan-line data, not the marker -- conservatively
-            // treat as non-Piglet until the node's next heartbeat.
-            coreReqBuf[coreReqTail].isPiglet  = false;
-            coreReqBuf[coreReqTail].boardType = PIGLET_BOARD_UNKNOWN;
-            coreReqBuf[coreReqTail].version[0] = '\0';
-            coreReqTail = nxt;
-          }
-        }
+        // TEXT carries scan-line data, not the marker -- conservatively
+        // treat as non-Piglet until the node's next heartbeat.
+        if (!found) coreQueueRegistration(info->src_addr, data, len);
       }
     } else if (type == JCMK_MSG_HEARTBEAT) {
       // Update heartbeat for known node; queue unknown node for registration.
@@ -4406,17 +4417,7 @@ static void jcmkOnRecv(const esp_now_recv_info_t* info,
           found = true; break;
         }
       }
-      if (!found) {
-        uint8_t nxt = (coreReqTail + 1) % CORE_REQ_QUEUE;
-        if (nxt != coreReqHead) {
-          memcpy(coreReqBuf[coreReqTail].mac, info->src_addr, 6);
-          coreReqBuf[coreReqTail].isBiscuit = (len >= (int)sizeof(jcmk_text_msg_t));
-          coreReqBuf[coreReqTail].isPiglet  = jcmkHasPigletMarker(data, len);
-          coreReqBuf[coreReqTail].boardType = jcmkGetPigletBoardType(data, len);
-          jcmkGetPigletVersion(data, len, coreReqBuf[coreReqTail].version);
-          coreReqTail = nxt;
-        }
-      }
+      if (!found) coreQueueRegistration(info->src_addr, data, len);
     } else if (type == PIG_MSG_OTA_ACK) {
       coreOtaOnAck(info->src_addr, data, len);
     }
@@ -4629,7 +4630,7 @@ static bool meshChOverrideClear(const uint8_t* mac) {
 }
 
 // ---- Core mode helpers (main loop only) ----
-static void coreFindOrAddNode(const uint8_t* mac, bool isBiscuit, bool isPiglet, uint8_t boardType, const char* version) {
+static bool coreFindOrAddNode(const uint8_t* mac, bool isBiscuit, bool isPiglet, uint8_t boardType, const char* version) {
   for (uint8_t i = 0; i < CORE_MAX_NODES; i++) {
     if (coreNodes[i].active && memcmp(coreNodes[i].mac, mac, 6) == 0) {
       coreNodes[i].lastHbMs = millis();
@@ -4643,7 +4644,7 @@ static void coreFindOrAddNode(const uint8_t* mac, bool isBiscuit, bool isPiglet,
         coreNodes[i].updateDeclined      = false;
         coreNodes[i].autoUpdateAttempted = false;
       }
-      return;
+      return true;
     }
   }
   for (uint8_t i = 0; i < CORE_MAX_NODES; i++) {
@@ -4663,9 +4664,10 @@ static void coreFindOrAddNode(const uint8_t* mac, bool isBiscuit, bool isPiglet,
       Serial.printf("[CORE] New %s node %d: %02X:%02X:%02X:%02X:%02X:%02X\n",
         isPiglet ? "Piglet" : (isBiscuit ? "Biscuit" : "JCMK"),
         i, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-      return;
+      return true;
     }
   }
+  return false;
 }
 
 static void coreReassignChannels() {
@@ -4860,11 +4862,14 @@ static void coreModeTick() {
     }
   }
 
+  bool registered=false;
   while (coreReqHead!=coreReqTail) {
-    uint8_t i=coreReqHead; coreReqHead=(coreReqHead+1)%CORE_REQ_QUEUE;
-    coreFindOrAddNode(coreReqBuf[i].mac, coreReqBuf[i].isBiscuit, coreReqBuf[i].isPiglet, coreReqBuf[i].boardType, coreReqBuf[i].version);
-    coreReassignChannels();
+    portENTER_CRITICAL(&coreReqMux);
+    CorReqSlot req=coreReqBuf[coreReqHead]; coreReqHead=(coreReqHead+1)%CORE_REQ_QUEUE;
+    portEXIT_CRITICAL(&coreReqMux);
+    if (coreFindOrAddNode(req.mac, req.isBiscuit, req.isPiglet, req.boardType, req.version)) registered=true;
   }
+  if (registered) coreReassignChannels();
   while (coreTextHead!=coreTextTail) {
     uint8_t i=coreTextHead; coreTextHead=(coreTextHead+1)%CORE_TEXT_QUEUE;
     coreParseAndLogText(coreTextBuf[i].line);
